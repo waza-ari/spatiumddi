@@ -302,14 +302,16 @@ up, walk this checklist — each item is a real, mostly-silent drop point:
 `create_static` / `update_static` reject (never silently) on:
 - **Duplicate MAC within the server group** — a MAC can be reserved only once
   across every scope in the same group (409).
-- **IP inside a `dynamic` pool on the scope** — the IP must be excluded from any
-  dynamic pool first (409). (Reserved/excluded pools do not block a static.)
+- **IP outside the scope's subnet CIDR** — a reservation must fall inside the
+  subnet its scope serves; an out-of-CIDR IP renders structurally invalid config
+  on Kea / Windows (422, #619).
 - **Malformed IP** — 422.
 
-Note what is **not** checked here: the reservation IP is **not** validated
-against the scope's subnet CIDR, and IP duplication across statics is not
-rejected at this layer — see the troubleshooting checklist above for why an
-out-of-subnet IP is dangerous.
+A reservation **inside a `dynamic` pool is allowed** — it's the standard idiom
+on Kea / FortiGate / Windows (all honor an in-pool reservation), so the old 409
+was dropped in #631. In-pool reservations are also counted toward pool
+occupancy, since the server won't hand the address out even when the reserved
+device is offline.
 
 ---
 
@@ -821,10 +823,11 @@ rule here has been surfaced to an operator, not just silently logged.
   — under the group-centric model every peer in the group serves
   the same reservation so duplicates across scopes in the same
   group are rejected. `409` at `backend/app/api/v1/dhcp/statics.py`.
-- **Static IP inside a dynamic pool.** A static reservation whose IP
-  falls inside a `dynamic` pool is refused; delete or shrink the pool,
-  or convert the pool to `reserved` / `excluded` first. `409` at
-  `backend/app/api/v1/dhcp/statics.py:164`.
+- **Static IP inside a dynamic pool.** Allowed (#631) — a reservation
+  inside a `dynamic` pool is the standard idiom on every driver we ship,
+  so it is honored, not refused. Allocating one from the IPAM side
+  (`status="static_dhcp"`) auto-creates the reservation on every scope
+  serving the subnet.
 - **Malformed IP.** Non-parseable IP strings return `422` at
   `backend/app/api/v1/dhcp/statics.py:155`.
 

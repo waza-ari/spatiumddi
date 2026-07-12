@@ -39,9 +39,10 @@ export function CreateStaticAssignmentModal({
     queryFn: () => dhcpApi.listPools(scope.id),
   });
 
-  // Reservations may not sit inside a dynamic pool (the backend rejects that in
-  // `_conflict_check`), so only offer reserved-pool ranges as IP hints.
-  const eligiblePools = pools.filter((p) => p.pool_type === "reserved");
+  // A reservation may sit anywhere in the subnet, including inside a dynamic
+  // pool (#631 — the backend no longer rejects that; Kea / FortiGate / Windows
+  // all honor an in-pool reservation). Offer every pool's endpoints as IP hints.
+  const eligiblePools = pools;
 
   const mut = useMutation({
     mutationFn: () => {
@@ -93,8 +94,8 @@ export function CreateStaticAssignmentModal({
             label="IP Address"
             hint={
               eligiblePools.length > 0
-                ? `Any IP in the subnet outside a dynamic pool; reserved-pool ranges are suggested below.`
-                : "Any IP within the subnet (outside a dynamic pool)."
+                ? `Any IP within the subnet (in-pool reservations are allowed); pool ranges are suggested below.`
+                : "Any IP within the subnet."
             }
           >
             <input

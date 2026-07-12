@@ -39,7 +39,6 @@ A minimal bundle looks like::
         "client_classes": [
             {"name": "voip", "test": "substring(option[60].hex,0,12) == 'Cisco-Phone'"}
         ],
-        "reservation_mode": "all",
     }
 
 NTP servers are REQUIRED to be emitted as DHCP option 42 (RFC 2132). Users
@@ -752,8 +751,14 @@ def render(
     if rendered_classes:
         dhcp4["client-classes"] = rendered_classes
 
-    if bundle.get("reservation_mode"):
-        dhcp4["reservation-mode"] = bundle["reservation_mode"]
+    # NOTE: we deliberately do NOT set ``reservations-out-of-pool``. Leaving it at
+    # the Kea default (false) is what makes in-pool host reservations work — Kea
+    # runs the in-pool check and won't hand a reserved address to another client
+    # (#631). Setting it true globally is a perf optimization that silently breaks
+    # every in-pool reservation, so if it's ever wanted it must be gated per-scope
+    # on "this scope has no in-pool reservations". The legacy pre-1.7
+    # ``reservation-mode`` key is intentionally absent too: Kea 2.x rejects it and
+    # nothing produces it.
 
     out: dict[str, Any] = {"Dhcp4": dhcp4}
 

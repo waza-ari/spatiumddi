@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from datetime import datetime
 from typing import Any
@@ -16,9 +15,12 @@ from app.api.v1.dhcp._audit import write_audit
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_hostname
 from app.core.permissions import require_resource_permission
-from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
-from app.models.ipam import Subnet
-from app.services.dhcp.static_ipam import detach_ipam_for_static, upsert_ipam_for_static
+from app.models.dhcp import DHCPScope, DHCPStaticAssignment
+from app.services.dhcp.static_ipam import (
+    assert_static_conflicts,
+    detach_ipam_for_static,
+    upsert_ipam_for_static,
+)
 from app.services.dhcp.windows_writethrough import push_static_change
 from app.services.tags import apply_tag_filter
 
@@ -138,63 +140,14 @@ class StaticResponse(BaseModel):
 async def _conflict_check(
     db, scope: DHCPScope, ip: str, mac: str, exclude_id: uuid.UUID | None = None
 ) -> None:
-    """Conflict: same MAC on same group (across scopes), IP inside a reserved/dynamic pool on another scope+group."""
-    # MAC dup across every scope served by the same group
-    same_mac = await db.execute(
-        select(DHCPStaticAssignment)
-        .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
-        .where(
-            DHCPScope.group_id == scope.group_id,
-            DHCPStaticAssignment.mac_address == mac,
-        )
-    )
-    for row in same_mac.scalars().all():
-        if exclude_id is not None and row.id == exclude_id:
-            continue
-        raise HTTPException(
-            status_code=409,
-            detail=f"MAC {mac} already reserved in this group in scope {row.scope_id}",
-        )
+    """Reject a reservation that dups a MAC in the group or leaves the subnet CIDR.
 
-    try:
-        ip_addr = ipaddress.ip_address(ip)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=f"Invalid IP: {e}") from e
-
-    # The reservation's IP must fall inside the scope's subnet. Kea renders the
-    # reservation *nested inside* that subnet's stanza
-    # (``"subnet4": [{"subnet": "<cidr>", "reservations": [...]}]``) and Windows
-    # keys reservations by the scope's network address, so an out-of-CIDR
-    # reservation ships structurally invalid config to the backend. Catch it
-    # here as a legible 422 instead of a downstream agent failure (#619).
-    subnet_row = await db.get(Subnet, scope.subnet_id)
-    if subnet_row is not None:
-        try:
-            network = ipaddress.ip_network(str(subnet_row.network), strict=False)
-        except ValueError:  # pragma: no cover — a malformed subnet CIDR can't be validated against
-            network = None
-        if network is not None and ip_addr not in network:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"IP {ip} is outside the scope's subnet {network}. "
-                    "A reservation must fall inside the subnet its scope serves."
-                ),
-            )
-
-    # IP inside existing pool of this scope — reject if dynamic
-    pools_res = await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope.id))
-    for p in pools_res.scalars().all():
-        try:
-            start = ipaddress.ip_address(str(p.start_ip))
-            end = ipaddress.ip_address(str(p.end_ip))
-        except ValueError:
-            continue
-        if start <= ip_addr <= end and p.pool_type == "dynamic":
-            raise HTTPException(
-                status_code=409,
-                detail=f"IP {ip} falls inside dynamic pool {p.start_ip}-{p.end_ip}; exclude it first",
-            )
+    Delegates to the shared :func:`assert_static_conflicts` so this HTTP path and
+    the IPAM auto-create path enforce identical rules. In-pool reservations are
+    *allowed* — that former 409 was dropped in #631 (Kea / FortiGate / Windows all
+    honor a reservation inside a dynamic range, and it's the standard idiom).
+    """
+    await assert_static_conflicts(db, scope, ip, mac, exclude_id=exclude_id)
 
 
 @router.get("/scopes/{scope_id}/statics", response_model=list[StaticResponse])

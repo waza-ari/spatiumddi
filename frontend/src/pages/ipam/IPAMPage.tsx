@@ -2984,6 +2984,11 @@ type CollisionWarning =
       existing_hostname: string | null;
       existing_subnet: string;
       existing_ip_id: string;
+    }
+  | {
+      kind: "dynamic_pool";
+      pool_start: string;
+      pool_end: string;
     };
 
 function parseCollisionWarnings(err: unknown): CollisionWarning[] | null {
@@ -3021,12 +3026,21 @@ function CollisionWarningBanner({
                 <span className="font-mono">{w.existing_ip}</span> in{" "}
                 <span className="font-mono">{w.existing_subnet}</span>
               </>
-            ) : (
+            ) : w.kind === "mac_collision" ? (
               <>
                 MAC <span className="font-mono">{w.mac_address}</span> is
                 already on <span className="font-mono">{w.existing_ip}</span>
                 {w.existing_hostname ? ` (${w.existing_hostname})` : ""} in{" "}
                 <span className="font-mono">{w.existing_subnet}</span>
+              </>
+            ) : (
+              <>
+                This IP is inside the dynamic DHCP pool{" "}
+                <span className="font-mono">
+                  {w.pool_start}–{w.pool_end}
+                </span>
+                . The server may also lease it — allocating as a static-DHCP
+                reservation pins it so it won't be handed out.
               </>
             )}
           </li>
@@ -3109,9 +3123,10 @@ function AddAddressModal({
     }
   }, [needsDhcpScope, dhcpScopes.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Which dynamic pool does the manually-entered IP fall in, if any?
-  // Server-side ``create_address`` will reject with 422 regardless, but
-  // a red inline warning + disabled submit button is friendlier.
+  // Which dynamic pool does the manually-entered IP fall in, if any? Allocation
+  // is allowed (#631) — this drives a soft amber heads-up so the operator knows
+  // the server may also lease the address; the actual override happens through
+  // the server-side collision path ("Allocate anyway").
   const typedDynamicPool = (() => {
     if (mode !== "manual" || !address) return null;
     const ipInt = ipStringToInt(address);
@@ -3313,10 +3328,13 @@ function AddAddressModal({
   // operator has typed something (empty is already blocked by canSubmit).
   const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
 
+  // In-pool allocation is allowed (#631) — the dynamic-pool case is a soft,
+  // overridable warning (banner below + a server-side collision the operator
+  // confirms with "Allocate anyway"), not a submit block.
   const canSubmit =
     !!hostname.trim() &&
     !hostnameErr &&
-    (mode === "next" ? !!nextPreview?.address : !!address && !typedDynamicPool);
+    (mode === "next" ? !!nextPreview?.address : !!address);
 
   // Compute preview FQDN
   const selectedZone = availableZones.find((z: DNSZone) => z.id === dnsZoneId);
@@ -3436,13 +3454,14 @@ function AddAddressModal({
               autoFocus
             />
             {typedDynamicPool && (
-              <p className="mt-1 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive">
+              <p className="mt-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
                 {address} is inside the dynamic DHCP pool{" "}
                 <span className="font-mono">
                   {typedDynamicPool.start_ip}–{typedDynamicPool.end_ip}
                 </span>
                 {typedDynamicPool.name ? ` (${typedDynamicPool.name})` : ""}.
-                The DHCP server owns this range — pick an address outside it.
+                The server may also lease it — allocate as a static-DHCP
+                reservation to pin it, or continue anyway.
               </p>
             )}
           </Field>
@@ -5017,15 +5036,6 @@ function SubnetDetail({
       }
     };
 
-    // Helper for the gap detector: a gap fully inside a dynamic pool
-    // is suppressed because those slots belong to the DHCP server, not
-    // to IPAM allocation. Reserved/excluded pools still surface gaps
-    // since the operator can manually allocate inside them.
-    const gapInsideDynamicPool = (s: number, e: number) =>
-      sortedPools.some(
-        (p) => p.pool_type === "dynamic" && p._start <= s && e <= p._end,
-      );
-
     let prevIpInt: number | null = null;
     for (const addr of sortedAddresses) {
       const ipInt = ipStringToInt(String(addr.address));
@@ -5036,10 +5046,11 @@ function SubnetDetail({
       }
       emitBoundariesUpTo(ipInt);
 
-      // Gap detection between the previous IP and this one. Skipped
-      // when a pool boundary just got emitted (the boundary already
-      // signals the discontinuity) or when the gap falls inside a
-      // dynamic pool (DHCP-owned, not operator-allocatable).
+      // Gap detection between the previous IP and this one. Skipped when a pool
+      // boundary just got emitted (the boundary already signals the
+      // discontinuity). Gaps inside a dynamic pool are now surfaced too so the
+      // operator can click through to allocate an in-pool static reservation
+      // (#631 — in-pool allocation is allowed, with a soft warning).
       //
       // Also skipped whenever a filter is active: gaps are computed from the
       // *filtered* list, so a filter that hides allocated rows would fabricate
@@ -5049,7 +5060,7 @@ function SubnetDetail({
         const lastWasPool = rows[rows.length - 1]?.kind === "pool-boundary";
         const gapStart = prevIpInt + 1;
         const gapEnd = ipInt - 1;
-        if (!lastWasPool && !gapInsideDynamicPool(gapStart, gapEnd)) {
+        if (!lastWasPool) {
           rows.push({ kind: "gap", startIpInt: gapStart, endIpInt: gapEnd });
         }
       }
@@ -6380,11 +6391,11 @@ function SubnetDetail({
                               </td>
                               <td className="px-4 py-2">
                                 {(() => {
-                                  // A static reservation sits outside every
-                                  // dynamic pool (validation forbids overlap),
-                                  // so the range match below never hits and the
-                                  // cell would read "—" for a DHCP-managed IP.
-                                  // Label it explicitly.
+                                  // A static reservation may sit inside a dynamic
+                                  // pool (#631), so label it explicitly rather
+                                  // than relying on the pool-range match below —
+                                  // otherwise an in-pool reservation would read
+                                  // as a plain dynamic slot.
                                   if (addr.status === "static_dhcp")
                                     return (
                                       <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400">
