@@ -2002,11 +2002,17 @@ already wires this up for every delete / allocate / create flow.
 
 - **IP must be inside the subnet's CIDR.** `422`. Same
   check applies in the import path.
-- **IP inside a dynamic DHCP pool is refused.** Manual allocation
-  inside an active `dynamic` pool is blocked — DHCP owns those
-  addresses. Move the pool to `reserved` / `excluded` or shrink it
-  first. `422`. `GET /subnets/{id}/next-ip-preview`
-  honours the same skip.
+- **IP inside a dynamic DHCP pool is allowed (soft warning).** Manual
+  allocation inside an active `dynamic` pool is permitted but returns a
+  `409` collision warning (`{warnings, requires_confirmation}`, kind
+  `dynamic_pool`) so the operator confirms with `force=true` — the pool
+  server could also lease the address (#631). When the row is
+  `status="static_dhcp"` the matching `DHCPStaticAssignment` is
+  auto-created on every scope serving the subnet, pinning the address so
+  it won't be handed out. *Auto*-allocation
+  (`allocate_next_ip` / `GET /subnets/{id}/next-ip-preview` /
+  bulk-allocate) still steps over dynamic pools — only the explicit,
+  operator-typed address opens up.
 - **IP already allocated in the subnet.** Duplicate address in the
   same subnet returns `409`.
 - **Malformed IP.** Non-parseable address in create / import paths

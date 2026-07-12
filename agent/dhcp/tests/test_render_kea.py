@@ -269,6 +269,21 @@ def test_render_wire_shape_reservation_from_statics(wire_bundle: dict) -> None:
     assert resv[0]["hostname"] == "printer1"
 
 
+def test_in_pool_reservation_renders_as_sibling_of_pool(wire_bundle: dict) -> None:
+    # #631 — a reservation inside the dynamic pool range is the standard idiom.
+    # The fixture's static 10.20.0.50 sits inside 10.20.0.10-10.20.7.254; assert
+    # the pool and the reservation are emitted as independent siblings (Kea's
+    # default reservations-out-of-pool=false makes it honor them), and that the
+    # legacy pre-1.7 ``reservation-mode`` key is NOT emitted (Kea 2.x rejects it).
+    out = render(wire_bundle)
+    dhcp4 = out["Dhcp4"]
+    subnet = dhcp4["subnet4"][0]
+    assert subnet["pools"] == [{"pool": "10.20.0.10 - 10.20.7.254"}]
+    assert subnet["reservations"][0]["ip-address"] == "10.20.0.50"
+    assert "reservation-mode" not in dhcp4
+    assert "reservations-out-of-pool" not in dhcp4
+
+
 def test_reservation_omits_client_id_when_absent(wire_bundle: dict) -> None:
     # #537 — the wire ScopeDef path injects ``client_id: None`` for statics
     # with no client-id; the renderer must OMIT the key entirely rather than

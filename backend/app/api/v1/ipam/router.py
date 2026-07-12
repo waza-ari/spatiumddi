@@ -58,6 +58,10 @@ from app.services.ai.operations_risky import (
     DeleteSubnetArgs,
 )
 from app.services.approvals.gate import gate_or_execute
+from app.services.dhcp.static_ipam import (
+    ensure_static_for_ipam,
+    remove_static_for_ipam,
+)
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
 )
@@ -6583,19 +6587,22 @@ async def create_address(
             detail=(f"No write permission on subnet or any address set covering {body.address}"),
         )
 
-    # Refuse allocation inside a dynamic DHCP pool — the DHCP server owns
-    # that range and will hand it out on first ``DISCOVER``. Other pool
-    # types (excluded / reserved) don't conflict with manual allocation.
+    # Allocating inside a dynamic DHCP pool is *allowed* (#631 — it used to be a
+    # hard 422). It's flagged as an overridable warning instead, because the pool
+    # server could also lease the address; the operator confirms via the same
+    # ``force`` path as other collisions. When status=static_dhcp the reservation
+    # created below pins the address so the server stops leasing it.
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet_id)
-    if dynamic_ranges and _ip_int_in_dynamic_pool(int(addr), dynamic_ranges):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"{body.address} falls inside a dynamic DHCP pool — those IPs "
-                "are managed by the DHCP server. Use a static-DHCP reservation "
-                "or pick an address outside the dynamic range."
-            ),
-        )
+    addr_int = int(addr)
+    dynamic_pool_warning: dict[str, Any] | None = None
+    for start_int, end_int in dynamic_ranges:
+        if start_int <= addr_int <= end_int:
+            dynamic_pool_warning = {
+                "kind": "dynamic_pool",
+                "pool_start": str(addr.__class__(start_int)),
+                "pool_end": str(addr.__class__(end_int)),
+            }
+            break
 
     # MAC address required for static_dhcp
     if body.status == "static_dhcp" and not body.mac_address:
@@ -6640,6 +6647,8 @@ async def create_address(
                 extra_zone_ids=body.extra_zone_ids,
             )
         )
+        if dynamic_pool_warning is not None:
+            warnings.append(dynamic_pool_warning)
         if warnings:
             raise _collision_http_exc(warnings)
 
@@ -6661,6 +6670,17 @@ async def create_address(
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases:
         await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
+
+    # A static_dhcp IPAM row must carry a real DHCP reservation on every scope
+    # serving the subnet — otherwise nothing tells the server to stop leasing the
+    # IP (the risk that made in-pool IPAM statics dangerous, #631). MAC is
+    # already required above, so this fires for every static_dhcp allocation on a
+    # DHCP-served subnet; a subnet with no scope is a no-op. Raises on a MAC/CIDR
+    # conflict so we never half-commit.
+    if ip.status == "static_dhcp":
+        await ensure_static_for_ipam(
+            db, subnet_id, ip, mac=str(ip.mac_address), hostname=ip.hostname, user=current_user
+        )
 
     db.add(
         _audit(
@@ -7070,6 +7090,22 @@ async def update_address(
         await _sync_dns_record(db, ip, subnet, zone_id=zone_id, action="update")
     elif subnet and restoring:
         await _sync_dns_record(db, ip, subnet, zone_id=ip.forward_zone_id, action="create")
+
+    # Keep the DHCP reservation in lock-step with the IPAM row's status (#631).
+    # Transition into static_dhcp (or a MAC/hostname change while static_dhcp)
+    # creates/updates the reservation on every scope serving the subnet;
+    # transitioning away tears it down. ``ensure_static_for_ipam`` is idempotent,
+    # so the "still static, MAC changed" case reuses the same call.
+    became_static = old_status != "static_dhcp" and ip.status == "static_dhcp"
+    still_static = old_status == "static_dhcp" and ip.status == "static_dhcp"
+    left_static = old_status == "static_dhcp" and ip.status != "static_dhcp"
+    mac_or_host_changed = "mac_address" in changes or "hostname" in changes
+    if (became_static or (still_static and mac_or_host_changed)) and ip.mac_address:
+        await ensure_static_for_ipam(
+            db, ip.subnet_id, ip, mac=str(ip.mac_address), hostname=ip.hostname, user=current_user
+        )
+    elif left_static:
+        await remove_static_for_ipam(db, ip, user=current_user)
 
     db.add(
         _audit(

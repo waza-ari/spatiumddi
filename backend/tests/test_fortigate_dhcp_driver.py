@@ -157,6 +157,31 @@ def test_build_body_ranges_and_reservation() -> None:
     assert "action" not in body["reserved-address"][0]
 
 
+def test_build_body_in_pool_reservation_kept() -> None:
+    # #631 — a reservation INSIDE the dynamic ip-range is the standard FortiOS
+    # idiom. reserved-address (from statics) and ip-range (from dynamic pools)
+    # are built independently with no cross-check, so an in-pool reservation
+    # renders normally alongside the range it sits in.
+    scope = ScopeDef(
+        subnet_cidr="192.168.20.0/24",
+        lease_time=3600,
+        is_active=True,
+        pools=(PoolDef("192.168.20.100", "192.168.20.200", "dynamic"),),
+        statics=(StaticAssignmentDef("192.168.20.120", "00:11:22:33:44:66", "printer2"),),
+    )
+    body = FortiGateDHCPDriver()._build_server_body("port2", scope)
+    assert body["ip-range"] == [{"id": 1, "start-ip": "192.168.20.100", "end-ip": "192.168.20.200"}]
+    assert body["reserved-address"] == [
+        {
+            "id": 1,
+            "type": "mac",
+            "ip": "192.168.20.120",
+            "mac": "00:11:22:33:44:66",
+            "description": "printer2",
+        }
+    ]
+
+
 def test_build_body_generic_options() -> None:
     body = FortiGateDHCPDriver()._build_server_body("port2", _full_scope())
     opts = {(o["code"], o["type"]): o for o in body["options"]}

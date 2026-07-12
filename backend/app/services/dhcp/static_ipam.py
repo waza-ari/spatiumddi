@@ -33,8 +33,10 @@ re-point-by-IP reconcile instead. Tracked separately.
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,13 +45,249 @@ from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.ipam_mirror import insert_ipam_mirror_row
 
 __all__ = [
+    "assert_static_conflicts",
     "detach_ipam_for_scope_statics",
     "detach_ipam_for_static",
+    "ensure_static_for_ipam",
     "remirror_scope_statics",
     "remove_ipam_for_scope_statics",
     "remove_ipam_for_static",
+    "remove_static_for_ipam",
     "upsert_ipam_for_static",
 ]
+
+
+async def assert_static_conflicts(
+    db: AsyncSession,
+    scope: DHCPScope,
+    ip: str,
+    mac: str,
+    *,
+    exclude_id: uuid.UUID | None = None,
+) -> None:
+    """Shared reservation conflict checks — raises ``HTTPException`` on conflict.
+
+    Used by both the DHCP statics API (``api/v1/dhcp/statics.py``) and the IPAM
+    auto-create path (``ensure_static_for_ipam``) so the two entry points enforce
+    *identical* rules:
+
+    1. The MAC must not already be reserved elsewhere in the same server group
+       (409). Uniqueness is per-group across every scope the group serves.
+    2. The IP must be a valid address (422) that falls inside the scope's subnet
+       (422). Kea renders the reservation nested inside that subnet's ``subnet4``
+       stanza and Windows keys reservations by the scope's network address, so an
+       out-of-CIDR reservation ships structurally invalid config (#619).
+
+    It deliberately does **not** reject an IP that falls inside a *dynamic pool*:
+    in-pool reservations are the standard idiom on Kea / FortiGate / Windows and
+    that check was dropped in #631.
+    """
+    # 1. MAC dup across every scope served by the same group.
+    same_mac = await db.execute(
+        select(DHCPStaticAssignment)
+        .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
+        .where(
+            DHCPScope.group_id == scope.group_id,
+            DHCPStaticAssignment.mac_address == mac,
+        )
+    )
+    for row in same_mac.scalars().all():
+        if exclude_id is not None and row.id == exclude_id:
+            continue
+        raise HTTPException(
+            status_code=409,
+            detail=f"MAC {mac} already reserved in this group in scope {row.scope_id}",
+        )
+
+    # 2. IP validity + subnet-CIDR containment.
+    try:
+        ip_addr = ipaddress.ip_address(ip)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=f"Invalid IP: {e}") from e
+    subnet_row = await db.get(Subnet, scope.subnet_id)
+    if subnet_row is not None:
+        try:
+            network = ipaddress.ip_network(str(subnet_row.network), strict=False)
+        except ValueError:  # pragma: no cover — a malformed subnet CIDR can't be validated against
+            network = None
+        if network is not None and ip_addr not in network:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"IP {ip} is outside the scope's subnet {network}. "
+                    "A reservation must fall inside the subnet its scope serves."
+                ),
+            )
+
+
+def _norm_mac(raw: str | None) -> str:
+    """12 lowercase hex chars, delimiters stripped — for change-detection only."""
+    if not raw:
+        return ""
+    return "".join(c for c in raw.lower() if c in "0123456789abcdef")
+
+
+async def ensure_static_for_ipam(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    ip_row: IPAddress,
+    *,
+    mac: str,
+    hostname: str | None,
+    user: object,
+) -> list[DHCPStaticAssignment]:
+    """Create/update the DHCP reservation(s) mirroring an IPAM ``static_dhcp`` row.
+
+    The reverse of :func:`upsert_ipam_for_static`. The mirror historically only
+    flowed reservation→IPAM, so an IPAM row marked ``status='static_dhcp'`` had no
+    matching ``DHCPStaticAssignment`` — nothing told the DHCP server to stop
+    leasing the IP (a real duplicate-IP risk once in-pool reservations were
+    allowed, #631). This closes that gap: when an IPAM address becomes
+    ``static_dhcp`` with a MAC, every DHCP scope serving its subnet gets a
+    reservation.
+
+    * **No scope serves the subnet** → no-op (returns ``[]``); a plain IPAM row is
+      all we can represent.
+    * **Multiple scopes** (a subnet served by more than one server group) → a
+      reservation in each; per-group MAC uniqueness keeps that safe, and the IPAM
+      mirror back-links to the first.
+    * **Idempotent** — an existing reservation for this IP in a scope is *updated*
+      (MAC / hostname) rather than duplicated, so it doubles as the MAC-change
+      path on update.
+
+    Raises ``HTTPException`` (via :func:`assert_static_conflicts`) if the MAC is
+    already reserved elsewhere in the group or the IP leaves the subnet CIDR —
+    surfaced to the IPAM caller so we never half-commit.
+    """
+    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415 — avoid api→service cycle
+    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
+    from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
+
+    scopes = (
+        (await db.execute(select(DHCPScope).where(DHCPScope.subnet_id == subnet_id)))
+        .scalars()
+        .all()
+    )
+    ip_str = str(ip_row.address)
+    host = hostname or ""
+    touched: list[DHCPStaticAssignment] = []
+    linked = False
+    for scope in scopes:
+        existing = (
+            await db.execute(
+                select(DHCPStaticAssignment).where(
+                    DHCPStaticAssignment.scope_id == scope.id,
+                    DHCPStaticAssignment.ip_address == ip_str,
+                )
+            )
+        ).scalar_one_or_none()
+
+        if existing is not None:
+            changed = (
+                _norm_mac(str(existing.mac_address)) != _norm_mac(mac) or existing.hostname != host
+            )
+            existing.ip_address_id = ip_row.id
+            if changed:
+                await assert_static_conflicts(db, scope, ip_str, mac, exclude_id=existing.id)
+                prev_mac, prev_ip = str(existing.mac_address), str(existing.ip_address)
+                existing.mac_address = mac
+                existing.hostname = host
+                await db.flush()
+                await push_static_change(
+                    db, existing, action="update", prev_mac=prev_mac, prev_ip=prev_ip
+                )
+                collect_wake(dhcp_group_channel(scope.group_id))
+                write_audit(
+                    db,
+                    user=user,  # type: ignore[arg-type]
+                    action="update",
+                    resource_type="dhcp_static_assignment",
+                    resource_id=str(existing.id),
+                    resource_display=f"{mac}->{ip_str}",
+                )
+                touched.append(existing)
+            if not linked:
+                ip_row.static_assignment_id = str(existing.id)
+                linked = True
+            continue
+
+        # No reservation yet on this scope — create one.
+        await assert_static_conflicts(db, scope, ip_str, mac)
+        st = DHCPStaticAssignment(
+            scope_id=scope.id,
+            ip_address=ip_str,
+            mac_address=mac,
+            hostname=host,
+            created_by_user_id=getattr(user, "id", None),
+            ip_address_id=ip_row.id,
+        )
+        db.add(st)
+        await db.flush()
+        await push_static_change(db, st, action="create")
+        collect_wake(dhcp_group_channel(scope.group_id))
+        if not linked:
+            ip_row.static_assignment_id = str(st.id)
+            linked = True
+        write_audit(
+            db,
+            user=user,  # type: ignore[arg-type]
+            action="create",
+            resource_type="dhcp_static_assignment",
+            resource_id=str(st.id),
+            resource_display=f"{mac}->{ip_str}",
+            new_value={
+                "ip_address": ip_str,
+                "mac_address": mac,
+                "hostname": host,
+                "auto_created_from": "ipam",
+            },
+        )
+        touched.append(st)
+    return touched
+
+
+async def remove_static_for_ipam(db: AsyncSession, ip_row: IPAddress, *, user: object) -> int:
+    """Delete the reservation(s) mirroring an IPAM row that just left ``static_dhcp``.
+
+    The reverse-teardown counterpart to :func:`ensure_static_for_ipam`, used when
+    ``update_address`` transitions a row *away* from ``status='static_dhcp'`` (the
+    ``delete_address`` path already sweeps ``ip_address_id``-linked reservations
+    through the same write-through). Reuses the batched write-through so Windows /
+    FortiGate members drop the reservation before we commit. Returns the count.
+    """
+    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
+    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
+    from app.services.dhcp.windows_writethrough import push_statics_bulk_delete  # noqa: PLC0415
+
+    rows = list(
+        (
+            await db.execute(
+                select(DHCPStaticAssignment).where(DHCPStaticAssignment.ip_address_id == ip_row.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return 0
+    await push_statics_bulk_delete(db, rows)
+    woken: set[uuid.UUID] = set()
+    for st in rows:
+        scope = await db.get(DHCPScope, st.scope_id)
+        if scope is not None and scope.group_id not in woken:
+            collect_wake(dhcp_group_channel(scope.group_id))
+            woken.add(scope.group_id)
+        write_audit(
+            db,
+            user=user,  # type: ignore[arg-type]
+            action="delete",
+            resource_type="dhcp_static_assignment",
+            resource_id=str(st.id),
+            resource_display=f"{st.mac_address}->{st.ip_address}",
+        )
+        await db.delete(st)
+    ip_row.static_assignment_id = None
+    return len(rows)
 
 
 async def upsert_ipam_for_static(
